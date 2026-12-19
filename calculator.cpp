@@ -5,8 +5,24 @@
 #include <algorithm>
 #include <string>
 #include <map>
+#include <utility>
+#include <limits>
+#include <cctype>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#include <conio.h>
+#include <io.h>
+#if defined(_MSC_VER) && __has_include(<easyx.h>) && !defined(CALC_TERMINAL)
+#define CALC_EASYX
+#include <easyx.h>
+#include <tchar.h>
+#endif
+#else
 #include <termios.h>
 #include <unistd.h>
+#include <poll.h>
+#endif
 using namespace std;
 vector<pair<double,double>> pts;
 
@@ -18,18 +34,23 @@ bool hasError = false;
 bool quiet = false;
 double xmin = -10;
 double xmax = 10;
-long long N = 200;
+const int N = 200;
 string errMsg;
 int errPos = -1;
 string errLine;
-vector<string> hist;
+struct HistoryEntry {
+    string input, result;
+};
+vector<HistoryEntry> hist;
+
 void setError(string msg, int p = -1)
 {
-    if (quiet) { hasError = true; errMsg = msg; errPos = p; return; }
+
     if (hasError) return;
     hasError = true;
     errMsg = msg;
     errPos = p;
+    if (quiet) return;
     cout << "错误：" << msg;
     if (p >= 0) cout << "（第 " << p + 1 << " 列）";
     cout << endl;
@@ -39,21 +60,29 @@ void setError(string msg, int p = -1)
         cout << "  " << string(p, ' ') << "^" << endl;
     }
 }
+
 double toRad(double x)
 {
-    if(degMode){return x*PI/180;}
-    else{return x;}
+    return degMode ? x * (PI / 180) : x;
 }
+
 double toDeg(double x)
 {
-    if(degMode){return x*180/PI;}
-    else{return x;}
+    return degMode ? x * (180 / PI) : x;
 }
+
 double applyFunction(string name, double x, int namePos)
 {
     if (name == "sin")   return sin(toRad(x));
     if (name == "cos")   return cos(toRad(x));
-    if (name == "tan")   return tan(toRad(x));
+    if (name == "tan")
+    {
+        // 只拦截表示为奇数倍直角的参数，保留邻近的有限值。
+        double period = degMode ? 180.0 : PI;
+        if (abs(remainder(x, period)) == period / 2)
+        { setError("tan 在奇数倍直角处无定义", namePos); return 0; }
+        return tan(toRad(x));
+    }
     if (name == "asin")
     {
         if (x < -1 || x > 1) { setError("asin 参数超出 [-1, 1]", namePos); return 0; }
@@ -87,6 +116,7 @@ double applyFunction(string name, double x, int namePos)
     setError("未知函数 " + name, namePos);
     return 0;
 }
+
 bool isLetter(char c)
 { return (c >= 'a' && c <= 'z')
     || (c >= 'A' && c <= 'Z'); }
@@ -95,7 +125,9 @@ bool isNum(char c)
     || c == '.'; }
 bool isReserved(string name)
 {
-    if (name == "pi" || name == "e") return true;
+    if (name == "pi" || name == "e" || name == "ans" || name == "root" ||
+        name == "deg" || name == "rad" || name == "DEG" || name == "RAD" ||
+        name == "history" || name == "help" || name == "exit") return true;
     string funcs[] = {"sin","cos","tan","asin","acos","atan",
                       "log","ln","exp","sqrt","abs","floor","ceil"};
     for (string f : funcs)
@@ -106,6 +138,7 @@ vector<string> tokens;
 vector<int> tokenStart;
 map<string, double> vars;
 int pos = 0;
+int expressionEnd = 0;
 double parseExpr();
 double parseTerm();
 double parsePrimary();
@@ -113,70 +146,128 @@ double parsePower();
 double parseUnary();
 string s;
 
-void addHistory(const string& line)
+void addHistory(const string& input, const string& result)
 {
-    hist.push_back(line);
+    hist.push_back({input, result});
     if (hist.size() > 50) hist.erase(hist.begin());
+}
+
+bool interactive()
+{
+#ifdef _WIN32
+    return _isatty(_fileno(stdin)) && _isatty(_fileno(stdout));
+#else
+    return isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+#endif
+}
+
+// 离开输入或图像界面时自动还原终端。管道输入不改变终端状态。
+class KeyMode {
+#ifndef _WIN32
+    termios original{};
+#endif
+public:
+    bool ready = false;
+    KeyMode()
+    {
+        if (!interactive()) return;
+#ifdef _WIN32
+        ready = true;
+#else
+        if (tcgetattr(STDIN_FILENO, &original) != 0) return;
+        termios raw = original;
+        raw.c_lflag &= ~(ICANON | ECHO | ISIG);
+        raw.c_cc[VMIN] = 1;
+        raw.c_cc[VTIME] = 0;
+        ready = tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0;
+#endif
+    }
+    ~KeyMode()
+    {
+#ifndef _WIN32
+        if (ready) tcsetattr(STDIN_FILENO, TCSANOW, &original);
+#endif
+    }
+};
+
+enum Key { Up = 256, Down, Left, Right };
+int readKey()
+{
+#ifdef _WIN32
+    int c = _getch();
+    if (c != 0 && c != 224) return c;
+    switch (_getch()) {
+        case 72: return Up;
+        case 80: return Down;
+        case 75: return Left;
+        case 77: return Right;
+    }
+#else
+    auto getByte = []() -> int {
+        unsigned char b;
+        return read(STDIN_FILENO, &b, 1) == 1 ? b : EOF;
+    };
+    int c = getByte();
+    if (c != 27) return c;
+    pollfd fd{STDIN_FILENO, POLLIN, 0};
+    if (poll(&fd, 1, 100) <= 0) return 27;
+    int prefix = getByte();
+    if ((prefix != '[' && prefix != 'O') || poll(&fd, 1, 100) <= 0) return 27;
+    switch (getByte()) {
+        case 'A': return Up;
+        case 'B': return Down;
+        case 'C': return Right;
+        case 'D': return Left;
+    }
+#endif
+    return 0;
 }
 
 bool readLine(string& line)
 {
     line.clear();
-    if (!isatty(STDIN_FILENO))
-        return (bool)getline(cin, line);
-
-    termios orig;
-    tcgetattr(STDIN_FILENO, &orig);
-    termios raw = orig;
-    raw.c_lflag &= ~(ICANON | ECHO | ISIG);   
-    raw.c_cc[VMIN] = 1;
-    raw.c_cc[VTIME] = 0;
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
-
-    int idx = (int)hist.size();   
-    string draft;                
-    const string prompt = "> ";
-
-    auto restore = [&]() { tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig); };
-    auto redraw = [&]() { cout << "\r\033[K" << prompt << line << flush; };
-
-    cout << prompt << flush;
+    KeyMode keys;
+    if (!keys.ready) return bool(getline(cin, line));
+    int idx = (int)hist.size();
+    string draft;
+    size_t cursor = 0;
+    auto redraw = [&]() {
+        cout << "\r\033[K> " << line;
+        if (cursor < line.size()) cout << "\033[" << line.size() - cursor << 'D';
+        cout << flush;
+    };
+    cout << "> " << flush;
     while (true)
     {
-        int c = getchar();
-        if (c == EOF) { restore(); cout << endl; return false; }
-        if (c == '\r' || c == '\n') { restore(); cout << endl; return true; }
-        if (c == 3) { line.clear(); restore(); cout << "^C" << endl; return true; }  
-        if (c == 4) { if (line.empty()) { restore(); cout << endl; return false; } continue; }
-        if (c == 127 || c == 8)
+        int c = readKey();
+        if (c == EOF || (c == 4 && line.empty())) { cout << endl; return false; }
+        if (c == '\r' || c == '\n') { cout << endl; return true; }
+        if (c == 3) { line.clear(); cout << "^C" << endl; return true; }
+        if (c == Up && idx > 0)
         {
-            if (!line.empty()) { line.pop_back(); cout << "\b \b" << flush; }
-            continue;
+            if (idx == (int)hist.size()) draft = line;
+            line = hist[--idx].input;
+            cursor = line.size();
         }
-        if (c == 27)                                 
+        else if (c == Down && idx < (int)hist.size())
         {
-            int a = getchar();
-            int b = getchar();
-            if (a != '[') continue;
-            if (b == 'A' && idx > 0)
-            {
-                if (idx == (int)hist.size()) draft = line;
-                idx--;
-                line = hist[idx];
-                redraw();
-            }
-            else if (b == 'B' && idx < (int)hist.size())
-            {
-                idx++;
-                line = (idx == (int)hist.size()) ? draft : hist[idx];
-                redraw();
-            }
-            continue;
+            ++idx;
+            line = idx == (int)hist.size() ? draft : hist[idx].input;
+            cursor = line.size();
         }
-        if (c >= 32 && c < 127) { line += (char)c; cout << (char)c << flush; }
+        else if (c == Left && cursor > 0) --cursor;
+        else if (c == Right && cursor < line.size()) ++cursor;
+        else if ((c == 127 || c == 8) && cursor > 0) line.erase(--cursor, 1);
+        else if (c >= 32 && c < 127)
+        {
+            bool append = cursor == line.size();
+            line.insert(cursor++, 1, (char)c);
+            if (append) { cout << (char)c << flush; continue; }
+        }
+        else continue;
+        redraw();
     }
 }
-
 
 string formatNumber(double x)
 {
@@ -186,6 +277,7 @@ string formatNumber(double x)
     if (r == "-0") r = "0";
     return r;
 }
+
 bool evalAtX(double x, double& y)
 {
     auto it = vars.find("x");
@@ -198,8 +290,12 @@ bool evalAtX(double x, double& y)
     quiet = true;
     hasError = false;
     pos = 0;
+    errMsg.clear();
+    errPos = -1;
     y = parseExpr();
-    bool ok = !hasError && pos == (int)tokens.size() && isfinite(y);
+    if (!hasError && pos < (int)tokens.size()) setError("多余的输入", tokenStart[pos]);
+    if (!hasError && !isfinite(y)) setError("结果超出范围", tokenStart[0]);
+    bool ok = !hasError;
 
     if (hadX) vars["x"] = oldX;
     else vars.erase("x");
@@ -208,6 +304,7 @@ bool evalAtX(double x, double& y)
     hasError = false;
     return ok;
 }
+
 bool derivAtX(double x, double& d)
 {
     double h = 1e-6 * max(1.0, abs(x));
@@ -219,6 +316,7 @@ bool derivAtX(double x, double& d)
     if (okM && evalAtX(x, f0)) { d = (f0 - fm) / h; return isfinite(d); }
     return false;
 }
+
 bool newton(double x0, double& root, string& msg, int& posOut)
 {
     posOut = -1;
@@ -232,17 +330,18 @@ bool newton(double x0, double& root, string& msg, int& posOut)
             posOut = errPos;
             return false;
         }
-        if (abs(fx) <= 1e-11) { root = x; return true; }
+        // 仅凭残差小会把系数很小的非零表达式误当作根。
+        if (fx == 0) { root = x; return true; }
         double dfx = 0;
         if (!derivAtX(x, dfx)) { msg = "无法计算导数"; return false; }
-        if (abs(dfx) <= 1e-8 * max(1.0, abs(fx)))
+        if (dfx == 0 || abs(dfx) < 1e-15 * abs(fx))
         { msg = "导数接近零，牛顿法无法继续"; return false; }
         double nx = x - fx / dfx;
         if (!isfinite(nx)) { msg = "迭代值超出范围"; return false; }
         if (abs(nx - x) <= 1e-12 * max(1.0, abs(nx)))
         {
             double fnx = 0;
-            if (evalAtX(nx, fnx) && abs(fnx) <= 1e-8) { root = nx; return true; }
+            if (evalAtX(nx, fnx) && abs(fnx) <= 1e-11) { root = nx; return true; }
             msg = "迭代停滞，未能收敛";
             return false;
         }
@@ -251,176 +350,238 @@ bool newton(double x0, double& root, string& msg, int& posOut)
     msg = "牛顿法在 100 次迭代内未收敛";
     return false;
 }
-void samplePlot()
+// 终端和 EasyX 共用观察窗口与采样逻辑。
+double ymin = -1, ymax = 1;
+int verticalSteps = 0;
+void samplePlot(int count)
 {
     pts.clear();
-    double step = (xmax - xmin) / N;
-    for (int i = 0; i < N; i++)
+    vector<double> ys;
+    double step = (xmax - xmin) / count;
+    for (int i = 0; i < count; ++i)
     {
-        double x = xmin + i * step;
-        double y = 0;
-        if (evalAtX(x, y)) pts.push_back({x, y});
+        double x = xmin + i * step, y;
+        if (evalAtX(x, y)) { pts.push_back({x, y}); ys.push_back(y); }
     }
+    if (ys.empty()) return;
+    sort(ys.begin(), ys.end());
+    double low = ys[ys.size() * 2 / 100], high = ys[ys.size() * 98 / 100];
+    // 常函数也要有非零的显示范围。先缩放端点，避免大数相减溢出。
+    if (high == low)
+    {
+        double pad = max(1.0, abs(low) * 0.05);
+        low = max(-numeric_limits<double>::max(), low - pad);
+        high = min(numeric_limits<double>::max(), high + pad);
+    }
+    else
+    {
+        double pad = high * 0.04 - low * 0.04;
+        low = max(-numeric_limits<double>::max(), low - pad);
+        high = min(numeric_limits<double>::max(), high + pad);
+    }
+    double delta = verticalSteps * (high * 0.05 - low * 0.05);
+    ymin = low + delta;
+    ymax = high + delta;
+    if (!isfinite(ymin) || !isfinite(ymax) || ymax <= ymin)
+    { ymin = low; ymax = high; verticalSteps = 0; }
+}
+
+// 将坐标映射到 [0, last]。跨度溢出时先将三个数同比例缩小。
+int project(double v, double lo, double hi, int last)
+{
+    if (!isfinite(hi - lo)) { lo /= 2; hi /= 2; v /= 2; }
+    return (int)lround(clamp((v - lo) / (hi - lo), 0.0, 1.0) * last);
 }
 
 void drawPlot()
 {
     const int W = 80, H = 30;
-    if (pts.empty())
+    if (pts.empty()) { cout << "当前窗口内没有可画的点" << endl; return; }
+    vector<string> grid(H, string(W, ' '));
+    int axisX = ymin <= 0 && ymax >= 0 ? project(0, ymin, ymax, H - 1) : -1;
+    int axisY = xmin <= 0 && xmax >= 0 ? project(0, xmin, xmax, W - 1) : -1;
+    for (int r = 0; r < H; ++r)
+        for (int col = 0; col < W; ++col)
+        {
+            bool xAxis = H - 1 - r == axisX, yAxis = col == axisY;
+            if ((xAxis && (yAxis || col % 10 == 0)) || (yAxis && r % 5 == 0))
+                grid[r][col] = '+';
+            else if (xAxis) grid[r][col] = '-';
+            else if (yAxis) grid[r][col] = '|';
+            else if (r % 5 == 0 || col % 10 == 0) grid[r][col] = '.';
+        }
+    for (auto [x,y] : pts)
     {
-        cout << "当前窗口内没有可画的点" << endl;
-        return;
-    }
-    vector<double> ys;
-    for (auto& p : pts) ys.push_back(p.second);
-    sort(ys.begin(), ys.end());
-    double ymin = ys[ys.size() * 2 / 100];
-    double ymax = ys[ys.size() * 98 / 100];
-    if (!(ymax > ymin)) { ymin -= 1; ymax += 1; }
-
-    vector<string> g(H, string(W, ' '));
-
-    bool hasXAxis = (0 >= ymin && 0 <= ymax);
-    bool hasYAxis = (0 >= (double)xmin && 0 <= (double)xmax);
-    if (hasXAxis)
-    {
-        int r0 = (int)((ymax - 0) / (ymax - ymin) * (H - 1) + 0.5);
-        for (int c = 0; c < W; c++) g[r0][c] = '-';
-    }
-    if (hasYAxis)
-    {
-        int c0 = (int)((0 - (double)xmin) / ((double)xmax - (double)xmin) * (W - 1) + 0.5);
-        for (int r = 0; r < H; r++) g[r][c0] = '|';
-    }
-    if (hasXAxis && hasYAxis)
-    {
-        int r0 = (int)((ymax - 0) / (ymax - ymin) * (H - 1) + 0.5);
-        int c0 = (int)((0 - (double)xmin) / ((double)xmax - (double)xmin) * (W - 1) + 0.5);
-        g[r0][c0] = '+';
-    }
-
-
-    for (auto& p : pts)
-    {
-        double x = p.first, y = p.second;
         if (y < ymin || y > ymax) continue;
-        int c = (int)((x - (double)xmin) / ((double)xmax - (double)xmin) * (W - 1) + 0.5);
-        int r = (int)((ymax - y) / (ymax - ymin) * (H - 1) + 0.5);
-        if (c < 0) c = 0;
-        if (c >= W) c = W - 1;
-        if (r < 0) r = 0;
-        if (r >= H) r = H - 1;
-        g[r][c] = '*';
+        int col = project(x, xmin, xmax, W - 1);
+        int row = H - 1 - project(y, ymin, ymax, H - 1);
+        grid[row][col] = '*';
     }
-
     cout << "x: [" << xmin << ", " << xmax << "]  y: [" << ymin << ", " << ymax << "]" << endl;
-    for (int r = 0; r < H; r++) cout << g[r] << endl;
+    for (const auto& row : grid) cout << row << '\n';
+    cout << flush;
 }
+
+bool movePlot(int key)
+{
+    double span = xmax - xmin, mid = xmin + span / 2;
+    switch (key)
+    {
+        case Left:  mid -= span * 0.05; break;
+        case Right: mid += span * 0.05; break;
+        case Up:    if (verticalSteps < 1000) ++verticalSteps; return true;
+        case Down:  if (verticalSteps > -1000) --verticalSteps; return true;
+        case '+': case '=': span /= 1.2; break;
+        case '-': span *= 1.2; break;
+        case 'r': case 'R': xmin = -10; xmax = 10; verticalSteps = 0; return true;
+        default: return false;
+    }
+    if (span < 1e-12 || span > 1e12 || mid - span / 2 >= mid + span / 2) return false;
+    xmin = mid - span / 2;
+    xmax = mid + span / 2;
+    return true;
+}
+
 void plotKeys()
 {
-    termios orig;
-    tcgetattr(STDIN_FILENO, &orig);
-    termios raw = orig;
-    raw.c_lflag &= ~(ICANON | ECHO | ISIG);
-    raw.c_cc[VMIN] = 1;
-    raw.c_cc[VTIME] = 0;
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
-
+    KeyMode keys;
+    if (!keys.ready) return;
     while (true)
     {
-        int c = getchar();
-        if (c == EOF || c == 3 || c == 'q' || c == 'Q' || c == '\r' || c == '\n') break;
-        double span = xmax - xmin;
-        bool changed = false;
-        if (c == '+')
+        cout << "[方向键平移  +/- 缩放  r 复位  q 退出]" << endl;
+        int c = readKey();
+        if (c == EOF || c == 3 || c == 4 || c == 27 || c == 'q' || c == 'Q' ||
+            c == '\r' || c == '\n') break;
+        if (movePlot(c))
         {
-            double mid = (xmin + xmax) / 2;
-            xmin = mid - span / 2 / 1.2;
-            xmax = mid + span / 2 / 1.2;
-            changed = true;
-        }
-        else if (c == '-')
-        {
-            double mid = (xmin + xmax) / 2;
-            xmin = mid - span / 2 * 1.2;
-            xmax = mid + span / 2 * 1.2;
-            changed = true;
-        }
-        else if (c == 27)
-        {
-            int a = getchar();
-            int b = getchar();
-            if (a == '[' && b == 'D') { xmin -= span * 0.05; xmax -= span * 0.05; changed = true; }
-            else if (a == '[' && b == 'C') { xmin += span * 0.05; xmax += span * 0.05; changed = true; }
-        }
-        if (changed)
-        {
-            samplePlot();
-            cout << "\033[2J\033[H" << flush;   
+            samplePlot(N);
+            cout << "\033[2J\033[H";
             drawPlot();
-            cout << "[←/→ 平移  +/- 缩放  q 退出]" << endl;
         }
     }
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig);
-    cout << endl;
 }
 
-int main()
+#ifdef CALC_EASYX
+void plotWindow()
 {
-    while(readLine(s))
+    const int L = 100, T = 50, W = 840, H = 480;
+    initgraph(980, 610, EX_SHOWCONSOLE | EX_NOCLOSE);
+    setbkcolor(RGB(248, 250, 252));
+    setbkmode(TRANSPARENT);
+    settextcolor(RGB(30, 55, 75));
+    settextstyle(17, 0, _T("Consolas"));
+    BeginBatchDraw();
+    for (;;)
     {
-    string orig = s;
-    s.erase(remove(s.begin(), s.end(), ' '), s.end());
+        cleardevice();
+        outtextxy(L, 15, _T("Arrows: pan    +/-: zoom    R: reset    Q / Esc: return"));
+        if (pts.empty()) outtextxy(L, 240, _T("No points in view. Press R to reset."));
+        else
+        {
+            int ax = T + H - project(0, ymin, ymax, H);
+            int ay = L + project(0, xmin, xmax, W);
+            TCHAR label[48];
+            for (int i = 0; i <= 10; ++i)
+            {
+                int u = L + W * i / 10, v = T + H * i / 10;
+                setlinecolor(RGB(210, 222, 232));
+                line(u, T, u, T+H);
+                line(L, v, L+W, v);
+                setlinecolor(RGB(40, 60, 80));
+                line(u, ax-3, u, ax+3);
+                line(ay-3, v, ay+3, v);
+                double f = i / 10.0;
+                _stprintf_s(label, 48, _T("%.4g"), xmin*(1-f) + xmax*f);
+                outtextxy(u-textwidth(label)/2, T+H+12, label);
+                _stprintf_s(label, 48, _T("%.4g"), ymax*(1-f) + ymin*f);
+                outtextxy(L-textwidth(label)-9, v-8, label);
+            }
+            if (ymin <= 0 && ymax >= 0) line(L, ax, L+W, ax);
+            if (xmin <= 0 && xmax >= 0) line(ay, T, ay, T+H);
+            outtextxy(L+W+15, ax-8, _T("x"));
+            outtextxy(ay-4, T-19, _T("y"));
+            setfillcolor(RGB(0, 117, 110));
+            // 密集描点，避免跨越渐近线连线。
+            for (auto [x,y] : pts)
+                if (y >= ymin && y <= ymax)
+                    solidcircle(L+project(x,xmin,xmax,W), T+H-project(y,ymin,ymax,H), 2);
+        }
+        FlushBatchDraw();
+        ExMessage msg = getmessage(EX_KEY);
+        if (msg.message != WM_KEYDOWN) continue;
+        int key = msg.vkcode;
+        if (key == VK_ESCAPE || key == VK_RETURN || key == 'Q') break;
+        if (key == VK_LEFT) key = Left;
+        else if (key == VK_RIGHT) key = Right;
+        else if (key == VK_UP) key = Up;
+        else if (key == VK_DOWN) key = Down;
+        else if (key == VK_ADD || key == VK_OEM_PLUS) key = '+';
+        else if (key == VK_SUBTRACT || key == VK_OEM_MINUS) key = '-';
+        else if (key != 'R') continue;
+        if (movePlot(key)) samplePlot(1680);
+    }
+    EndBatchDraw();
+    closegraph();
+}
+#endif
+
+// 按字符类别分组。空格只分隔词，不把 “1 2” 拼成 “12”。
+bool tokenize()
+{
     tokens.clear();
     tokenStart.clear();
     pos = 0;
+    expressionEnd = (int)s.size();
+    for (int i = 0; i < (int)s.size(); )
+    {
+        if (isspace((unsigned char)s[i])) { ++i; continue; }
+        int start = i;
+        char c = s[i++];
+        if (isNum(c)) while (i < (int)s.size() && isNum(s[i])) ++i;
+        else if (isLetter(c)) while (i < (int)s.size() && isLetter(s[i])) ++i;
+        else if (string("+-*/^(),=").find(c) == string::npos)
+        { setError("非法字符，请使用英文半角符号", start); return false; }
+        if (tokens.size() >= 1024)
+        { setError("算式过长，请分段计算", start); return false; }
+        tokens.push_back(s.substr(start, i - start));
+        tokenStart.push_back(start);
+    }
+    return !tokens.empty();
+}
+
+void calculate()
+{
+    const string& orig = s;
     hasError = false;
     errLine = s;
-    if (s.empty()){continue;}
-    else
+    replace(errLine.begin(), errLine.end(), '\t', ' ');
+    errMsg.clear();
+    errPos = -1;
+    if (!tokenize()) return;
+    if (tokens.size() == 1)
     {
-    if (s == "deg")
-    { degMode = true;  cout << "角度模式" << endl; continue; }
-    if (s == "rad")
-    { degMode = false; cout << "弧度模式" << endl; continue; }
-    string cur = "";
-    int curStart = 0;
-    for (int i = 0; i < (int)s.size(); i++)
-    {
-        char c = s[i];
-        if (isNum(c) || isLetter(c))
+        string cmd = tokens[0];
+        if (cmd == "deg" || cmd == "DEG") { degMode = true; cout << "角度模式" << endl; return; }
+        if (cmd == "rad" || cmd == "RAD") { degMode = false; cout << "弧度模式" << endl; return; }
+        if (cmd == "history")
         {
-            if (cur.empty()){ cur += c; curStart = i;}
-            else{
-                if (isNum(cur[0]) == isLetter(c))
-                {
-                    tokens.push_back(cur);
-                    tokenStart.push_back(curStart);
-                    cur = "";
-                    curStart = i;
-                    cur += c;}
-                else{
-                    cur += c;
-                }
-                }
+            if (hist.empty()) cout << "暂无历史记录" << endl;
+            for (const auto& entry : hist)
+                cout << entry.input << "  =>  " << entry.result << endl;
+            return;
         }
-        else
+        if (cmd == "help")
         {
-            if (cur.size()!= 0){tokens.push_back(cur); tokenStart.push_back(curStart); cur = "";}
-            if (string("+-*/^(),=").find(c) == string::npos)
-            {
-                setError(string("非法字符 ") + c, i);
-                break;
-            }
-            string m = "";
-            m += c;
-            tokens.push_back(m);
-            tokenStart.push_back(i);
+            cout << "计算  2^3^2   sin(pi/2)   a=3   ans+1   乘法请写 *\n"
+                 << "函数  sin cos tan asin acos atan log ln exp sqrt abs floor ceil\n"
+                 << "绘图  y=x^2-2   方向键平移，+/- 缩放，r 复位，q 返回\n"
+                 << "求根  root(x^2-2,1)   参数为表达式和初值\n"
+                 << "命令  deg / rad   history   exit   当前为"
+                 << (degMode ? "角度模式" : "弧度模式") << endl;
+            return;
         }
     }
-    if (cur.size() != 0){tokens.push_back(cur); tokenStart.push_back(curStart);}
-    }
-    if (hasError) continue;
+    // 初值只求一次，逗号左侧的表达式要在每轮迭代中重新计算。
     if (tokens.size() >= 2 && tokens[0] == "root" && tokens[1] == "(")
     {
         int depth = 0;
@@ -441,12 +602,12 @@ int main()
                 comma = i;
             }
         }
-        if (bad) continue;
-        if (closeIdx == -1) { setError("缺少右括号", (int)s.size()); continue; }
+        if (bad) return;
+        if (closeIdx == -1) { setError("缺少右括号", (int)s.size()); return; }
         if (closeIdx != (int)tokens.size() - 1)
-        { setError("多余的输入", tokenStart[closeIdx + 1]); continue; }
+        { setError("多余的输入", tokenStart[closeIdx + 1]); return; }
         if (comma == -1 || comma == 2 || comma == closeIdx - 1)
-        { setError("root 需要两个参数:root(表达式, 初值)", tokenStart[0]); continue; }
+        { setError("root 需要两个参数:root(表达式, 初值)", tokenStart[0]); return; }
 
         vector<string> allTok = tokens;
         vector<int> allStart = tokenStart;
@@ -454,122 +615,144 @@ int main()
         tokenStart.assign(allStart.begin() + comma + 1, allStart.begin() + closeIdx);
         pos = 0;
         hasError = false;
+        expressionEnd = allStart[closeIdx];
         double x0 = parseExpr();
-        if (hasError) continue;
+        if (hasError) return;
         if (pos != (int)tokens.size())
         {
-            setError("多余的输入", pos < (int)tokenStart.size() ? tokenStart[pos] : (int)s.size());
-            continue;
+            setError("多余的输入", pos < (int)tokenStart.size() ? tokenStart[pos] : expressionEnd);
+            return;
         }
         if (!isfinite(x0))
         {
             setError("初值超出范围", -1);
-            continue;
+            return;
         }
         tokens.assign(allTok.begin() + 2, allTok.begin() + comma);
         tokenStart.assign(allStart.begin() + 2, allStart.begin() + comma);
         pos = 0;
+        expressionEnd = allStart[comma];
         double root = 0;
         string rmsg;
         int rpos = -1;
-        if (!newton(x0, root, rmsg, rpos)) { setError(rmsg, rpos); continue; }
+        if (!newton(x0, root, rmsg, rpos)) { setError(rmsg, rpos); return; }
         lastAns = root;
         cout << formatNumber(root) << endl;
-        addHistory(orig);
-        continue;
+        addHistory(orig, formatNumber(root));
+        return;
     }
-    if (s.size() >= 2 && s[0] == 'y' && s[1] == '=')
+    if (tokens.size() >= 2 && tokens[0] == "y" && tokens[1] == "=")
     {
-        tokens.erase(tokens.begin(), tokens.begin() + 2);  
+        tokens.erase(tokens.begin(), tokens.begin() + 2);
         tokenStart.erase(tokenStart.begin(), tokenStart.begin() + 2);
-        samplePlot();
+        movePlot('r');
+        int count = N;
+#ifdef CALC_EASYX
+        if (interactive()) count = 1680;
+#endif
+        samplePlot(count);
         if (pts.empty())
         {
-            setError(errMsg.empty() ? "表达式无法求值" : errMsg, errMsg.empty() ? -1 : errPos);
-            continue;
+            setError(errMsg.empty() ? "当前范围内没有有效采样点" : errMsg, errPos);
+            return;
         }
-        drawPlot();
-        if (isatty(STDIN_FILENO))
+#ifdef CALC_EASYX
+        if (interactive()) plotWindow();
+        else
+#endif
         {
-            cout << "[←/→ 平移  +/- 缩放  q 退出]" << endl;
-            plotKeys();
+            drawPlot();
+            if (interactive()) plotKeys();
         }
-        addHistory(orig);
-        continue;
+        addHistory(orig, "函数图像");
+        return;
     }
-    if (tokens.size() >= 2 && tokens[1] == "=")
+
+    bool assign = tokens.size() >= 2 && tokens[1] == "=";
+    if (assign)
     {
-            string name = tokens[0];
-            if (!isLetter(tokens[0][0]))
-            { setError("赋值左边必须是变量名", tokenStart[0]); continue; }
-            if (isReserved(name))
-            { setError("变量名错误 " + name, tokenStart[0]); continue; }
-            pos = 2;
-            double v = parseExpr();
-            if (hasError) continue;
-            if (pos != (int)tokens.size())
-            { setError("多余的输入", pos < (int)tokenStart.size() ? tokenStart[pos] : (int)s.size()); continue; }
-            if (!isfinite(v)) { setError("结果超出范围", (int)s.size()); continue; }
-            vars[name] = v;
-            lastAns = v;
-            cout << formatNumber(v) << endl;
-            addHistory(orig);
-            continue;
-            }
-        double r = parseExpr();
-    if (hasError) continue;
-    if (pos != (int)tokens.size())
-        setError("多余的输入", pos < (int)tokenStart.size() ? tokenStart[pos] : (int)s.size());
-    else if (!isfinite(r))
-        setError("结果超出范围", (int)s.size());
-    else 
-    { 
-    lastAns = r;
-    cout << formatNumber(r) << endl;
-    addHistory(orig);
+        if (!isLetter(tokens[0][0]))
+        { setError("赋值左边必须是变量名", tokenStart[0]); return; }
+        if (isReserved(tokens[0]))
+        { setError("不能给保留名称赋值 " + tokens[0], tokenStart[0]); return; }
+        pos = 2;
     }
+
+    // 完整解析成功才更新变量、ans 和历史记录。
+    double value = parseExpr();
+    if (hasError) return;
+    if (pos != (int)tokens.size()) { setError("多余的输入", tokenStart[pos]); return; }
+    if (!isfinite(value)) { setError("结果超出范围", (int)s.size()); return; }
+    if (assign) vars[tokens[0]] = value;
+    lastAns = value;
+    string result = formatNumber(value);
+    cout << result << endl;
+    addHistory(orig, result);
 }
+
+int main()
+{
+#ifdef _WIN32
+    const UINT oldCodePage = GetConsoleOutputCP();
+    SetConsoleOutputCP(CP_UTF8);
+    HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mode = 0;
+    bool console = GetConsoleMode(output, &mode) != 0;
+    if (console)
+        SetConsoleMode(output, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+#endif
+    if (interactive()) cout << "科学计算器  |  help 查看用法，exit 退出" << endl;
+    while (readLine(s))
+    {
+        if (!s.empty() && s.back() == '\r') s.pop_back();
+        auto begin = s.find_first_not_of(" \t");
+        if (begin == string::npos) continue;
+        if (s.substr(begin, s.find_last_not_of(" \t") - begin + 1) == "exit")
+            break;
+        calculate();
+    }
+#ifdef _WIN32
+    if (console) SetConsoleMode(output, mode);
+    if (oldCodePage) SetConsoleOutputCP(oldCodePage);
+#endif
+    return 0;
+}
+
+// 括号内再次解析完整表达式，返回前消费配对的右括号。
+double parseGroup()
+{
+    ++pos;
+    double v = parseExpr();
+    if (hasError) return 0;
+    if (pos >= (int)tokens.size() || tokens[pos] != ")")
+    {
+        setError("缺少右括号", pos < (int)tokens.size() ? tokenStart[pos] : expressionEnd);
+        return 0;
+    }
+    ++pos;
+    return v;
 }
 
 double parsePrimary()
 {
     if (pos >= (int)tokens.size())
     {
-    setError("表达式不完整", (int)s.size());
-    return 0;
-    }
-    if (tokens[pos] == "(")
-    {
-    pos ++;
-    double v = parseExpr();
-    if (hasError) return 0;
-    if (pos < (int)tokens.size() && tokens[pos] == ")")
-        pos ++;
-    else
-    {
-        setError("缺少右括号", (int)s.size());
+        setError("表达式不完整", expressionEnd);
         return 0;
     }
-    return v;
-    }
+    if (tokens[pos] == "(") return parseGroup();
     if (isLetter(tokens[pos][0]))
     {
         string name = tokens[pos];
         int namePos = tokenStart[pos];
-        pos ++;
+        ++pos;
         if (pos < (int)tokens.size() && tokens[pos] == "(")
         {
-            pos ++;
-            double arg = parseExpr();
+            double arg = parseGroup();
             if (hasError) return 0;
-            if (pos < (int)tokens.size() && tokens[pos] == ")")
-                pos ++;
-            else
-            {
-                setError("缺少右括号", (int)s.size());
-                return 0;
-            }
-            return applyFunction(name, arg, namePos);
+            double value = applyFunction(name, arg, namePos);
+            if (!isfinite(value)) { setError("函数结果超出范围", namePos); return 0; }
+            return value;
         }
         if (name == "pi") return PI;
         if (name == "e")  return E;
@@ -591,7 +774,7 @@ double parsePrimary()
         double d = 0;
         try { d = stod(tokens[pos]); }
         catch (...) { setError("数字超出范围", tokenStart[pos]); return 0; }
-        pos ++;
+        ++pos;
         return d;
     }
     setError("意外的符号 " + tokens[pos], tokenStart[pos]);
@@ -605,14 +788,16 @@ double parseTerm()
     {
         int opPos = tokenStart[pos];
         string op = tokens[pos];
-        pos ++;
+        ++pos;
         double r = parseUnary();
+        if (hasError) return 0;
         if (op == "*") v = v * r;
         else
         {
             if (r == 0) { setError("除数为零", opPos); return 0; }
             v = v / r;
         }
+        if (!isfinite(v)) { setError("结果超出范围", opPos); return 0; }
     }
     return v;
 }
@@ -622,36 +807,44 @@ double parseExpr()
     double v = parseTerm();
     while (pos < (int)tokens.size() && (tokens[pos] == "+" || tokens[pos] == "-"))
     {
-        string op = tokens[pos];
-        pos ++;
+        int opPos = tokenStart[pos];
+        string op = tokens[pos++];
         double r = parseTerm();
+        if (hasError) return 0;
         if (op == "+") v = v + r;
         else           v = v - r;
+        if (!isfinite(v)) { setError("结果超出范围", opPos); return 0; }
     }
     return v;
 }
+
 double parseUnary()
 {
     if (pos < (int)tokens.size() && tokens[pos] == "-")
     {
-        pos ++;
+        ++pos;
         return -parseUnary();
     }
     if (pos < (int)tokens.size() && tokens[pos] == "+")
     {
-        pos ++;
+        ++pos;
         return parseUnary();
     }
     return parsePower();
 }
+
 double parsePower()
 {
     double v = parsePrimary();
+    if (hasError) return 0;
     if (pos < int(tokens.size()) && tokens[pos]== "^")
     {
-        pos ++;
+        int opPos = tokenStart[pos++];
         double u = parseUnary();
+        if (hasError) return 0;
         v = pow(v,u);
+        if (!isfinite(v))
+        { setError("乘方无实数结果或超出范围", opPos); return 0; }
     }
     return v;
 }

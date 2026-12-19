@@ -1,5 +1,15 @@
-calc
-calculator
+# 本地编译产物
+/calc
+/calculator
+*.exe
+*.o
+*.obj
+*.pdb
+*.ilk
+*.dSYM/
+
+# 编辑器、系统及测试缓存
+.vs/
 .DS_Store
 __pycache__/
-*.o
+*.pyc

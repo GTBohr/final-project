@@ -1,19 +1,19 @@
-CXX      ?= clang++
-CXXFLAGS ?= -std=c++17 -Wall -Wextra -O2 -I src
-LDFLAGS  ?=
+CXX      ?= c++
+CXXFLAGS ?= -std=c++17 -Wall -Wextra -O2
+PYTHON   ?= python3
+TARGET   := calc
 
-SRC := $(wildcard *.cpp) $(wildcard src/*.cpp)
-TARGET := calc
-
-.PHONY: all run clean
-
+.PHONY: all run test clean
 all: $(TARGET)
 
-$(TARGET): $(SRC)
-	$(CXX) $(CXXFLAGS) -o $@ $(SRC) $(LDFLAGS)
+$(TARGET): calculator.cpp Makefile
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(LDLIBS)
 
 run: $(TARGET)
 	./$(TARGET)
+
+test: $(TARGET)
+	$(PYTHON) test_function.py
 
 clean:
 	rm -f $(TARGET)
