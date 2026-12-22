@@ -77,7 +77,6 @@ double applyFunction(string name, double x, int namePos)
     if (name == "cos")   return cos(toRad(x));
     if (name == "tan")
     {
-        // 只拦截表示为奇数倍直角的参数，保留邻近的有限值。
         double period = degMode ? 180.0 : PI;
         if (abs(remainder(x, period)) == period / 2)
         { setError("tan 在奇数倍直角处无定义", namePos); return 0; }
@@ -161,7 +160,6 @@ bool interactive()
 #endif
 }
 
-// 离开输入或图像界面时自动还原终端。管道输入不改变终端状态。
 class KeyMode {
 #ifndef _WIN32
     termios original{};
@@ -330,7 +328,6 @@ bool newton(double x0, double& root, string& msg, int& posOut)
             posOut = errPos;
             return false;
         }
-        // 仅凭残差小会把系数很小的非零表达式误当作根。
         if (fx == 0) { root = x; return true; }
         double dfx = 0;
         if (!derivAtX(x, dfx)) { msg = "无法计算导数"; return false; }
@@ -350,7 +347,6 @@ bool newton(double x0, double& root, string& msg, int& posOut)
     msg = "牛顿法在 100 次迭代内未收敛";
     return false;
 }
-// 终端和 EasyX 共用观察窗口与采样逻辑。
 double ymin = -1, ymax = 1;
 int verticalSteps = 0;
 void samplePlot(int count)
@@ -366,7 +362,6 @@ void samplePlot(int count)
     if (ys.empty()) return;
     sort(ys.begin(), ys.end());
     double low = ys[ys.size() * 2 / 100], high = ys[ys.size() * 98 / 100];
-    // 常函数也要有非零的显示范围。先缩放端点，避免大数相减溢出。
     if (high == low)
     {
         double pad = max(1.0, abs(low) * 0.05);
@@ -386,7 +381,6 @@ void samplePlot(int count)
     { ymin = low; ymax = high; verticalSteps = 0; }
 }
 
-// 将坐标映射到 [0, last]。跨度溢出时先将三个数同比例缩小。
 int project(double v, double lo, double hi, int last)
 {
     if (!isfinite(hi - lo)) { lo /= 2; hi /= 2; v /= 2; }
@@ -501,7 +495,6 @@ void plotWindow()
             outtextxy(L+W+15, ax-8, _T("x"));
             outtextxy(ay-4, T-19, _T("y"));
             setfillcolor(RGB(0, 117, 110));
-            // 密集描点，避免跨越渐近线连线。
             for (auto [x,y] : pts)
                 if (y >= ymin && y <= ymax)
                     solidcircle(L+project(x,xmin,xmax,W), T+H-project(y,ymin,ymax,H), 2);
@@ -525,7 +518,6 @@ void plotWindow()
 }
 #endif
 
-// 按字符类别分组。空格只分隔词，不把 “1 2” 拼成 “12”。
 bool tokenize()
 {
     tokens.clear();
@@ -581,7 +573,6 @@ void calculate()
             return;
         }
     }
-    // 初值只求一次，逗号左侧的表达式要在每轮迭代中重新计算。
     if (tokens.size() >= 2 && tokens[0] == "root" && tokens[1] == "(")
     {
         int depth = 0;
@@ -678,7 +669,6 @@ void calculate()
         pos = 2;
     }
 
-    // 完整解析成功才更新变量、ans 和历史记录。
     double value = parseExpr();
     if (hasError) return;
     if (pos != (int)tokens.size()) { setError("多余的输入", tokenStart[pos]); return; }
@@ -718,7 +708,6 @@ int main()
     return 0;
 }
 
-// 括号内再次解析完整表达式，返回前消费配对的右括号。
 double parseGroup()
 {
     ++pos;
